@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Major Assignment 3 - Troy Ventura</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <script src="https://d3js.org/d3.v7.min.js"></script>
+  <style>
+    body {
+      font-family: Arial, Helvetica, sans-serif;
+      margin: 0;
+      overflow: hidden;
+    }
+
+    header {
+      height: 60px;
+      padding: 8px 16px;
+      background: #f6f6f6;
+      border-bottom: 1px solid #e1e1e1;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    #controls {
+      position: absolute;
+      right: 12px;
+      top: 72px;
+      background: rgba(255,255,255,0.95);
+      padding: 10px;
+      border-radius: 6px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.12);
+      font-size: 13px;
+      width: 220px;
+      z-index: 10;
+    }
+
+    #controls label { display:block; font-size:12px; margin-top:6px; }
+    #controls input[type=range] { width:100%; }
+
+    #legend {
+      position: absolute;
+      left: 12px;
+      top: 72px;
+      background: rgba(255,255,255,0.95);
+      padding: 8px;
+      border-radius: 6px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.12);
+      font-size: 12px;
+      max-height: 60vh;
+      overflow:auto;
+      z-index: 10;
+    }
+
+    svg {
+      width: 100vw;
+      height: calc(100vh - 60px);
+      display: block;
+    }
+
+    .node { stroke: #fff; stroke-width: 0.6px; cursor: pointer; }
+    .link { stroke: #999; stroke-opacity: 0.6; }
+
+    .tooltip {
+      position: absolute;
+      pointer-events: none;
+      background: rgba(255,255,255,0.98);
+      border: 1px solid #bbb;
+      padding: 8px;
+      border-radius: 4px;
+      font-size: 13px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.15);
+      z-index: 20;
+      display: none;
+      max-width: 300px;
+    }
+
+    .title {
+      font-weight: 600;
+      margin-right: 20px;
+    }
+
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title">Major Assignment 3 - Troy Ventura</div>
+  </header>
+
+  <div id="legend"></div>
+
+  <div id="controls">
+    <div style="font-weight:600; margin-bottom:6px;">Force parameters</div>
+
+    <label>charge (manyBody) <span id="chargeVal">-30</span>
+      <input id="charge" type="range" min="-300" max="0" step="1" value="-30">
+    </label>
+
+    <label>collide factor (multiplier) <span id="collideVal">1.8</span>
+      <input id="collide" type="range" min="0.5" max="4" step="0.1" value="1.8">
+    </label>
+
+    <label>link strength <span id="linkVal">0.7</span>
+      <input id="link" type="range" min="0.05" max="2" step="0.01" value="0.7">
+    </label>
+
+    <div style="margin-top:8px; font-size:12px; color:#444;">
+      Node size = sqrt(degree). Colors = top 10 countries; others gray.
+    </div>
+  </div>
+
+  <div id="tooltip" class="tooltip"></div>
+
+  <svg id="viz"></svg>
+
+  <script>
+    // Try to load the author JSON;
+    (async function() {
+      const paths = ['author_network.json', 'publication_network.json', 'publication_network.json']; // last repeated harmlessly
+      let data = null;
+      for (const p of paths) {
+        try {
+          data = await d3.json(p);
+          if (data) break;
+        } catch (e) {
+          // try next
+        }
+      }
+      if (!data) {
+        d3.select('body').append('div').style('padding','20px').text('ERROR: Could not load JSON (tried author_collaboration_network.json and publication_network.json).');
+        return;
+      }
+
+      
+      const nodes = data.nodes.map(d => Object.assign({}, d));
+      const links = data.links.map(d => Object.assign({}, d));
+
+      // Build degree 
+      const deg = new Map();
+      nodes.forEach(n => deg.set(n.id, 0));
+      links.forEach(l => {
+        const s = (typeof l.source === 'object' && l.source.id) ? l.source.id : l.source;
+        const t = (typeof l.target === 'object' && l.target.id) ? l.target.id : l.target;
+        if (deg.has(s)) deg.set(s, deg.get(s) + 1);
+        if (deg.has(t)) deg.set(t, deg.get(t) + 1);
+        // replace with ids for d3.forceLink
+        l.source = s;
+        l.target = t;
+      });
+
+      // Country check 
+      nodes.forEach(n => {
+        if (!n.Country) {
+          // fallback to "Unknown"
+          n.Country = n.Country || 'Unknown';
+        }
+      });
+
+      // Find top 10 countries and color code 
+      const countryCounts = d3.rollups(nodes, v => v.length, d => d.Country || 'Unknown')
+                              .sort((a,b) => d3.descending(a[1], b[1]));
+      const topCountries = countryCounts.slice(0,10).map(d => d[0]);
+
+      const palette = d3.schemeCategory10.concat(d3.schemeTableau10 || []);
+      const colorScale = d3.scaleOrdinal()
+                           .domain(topCountries)
+                           .range(palette.slice(0, topCountries.length));
+
+      nodes.forEach(n => {
+        n._color = topCountries.includes(n.Country) ? colorScale(n.Country) : '#A9A9A9';
+      });
+
+      // Node size scale based on degree
+      const degrees = Array.from(deg.values());
+      const dMin = d3.min(degrees), dMax = d3.max(degrees);
+      const rScale = d3.scaleSqrt()
+                       .domain([dMin || 0, dMax || 1])
+                       .range([3,12]);
+
+      // SVG and groups
+      const svg = d3.select('#viz');
+      const width = +svg.node().clientWidth;
+      const height = +svg.node().clientHeight;
+
+      // Build simulation
+      const linkForce = d3.forceLink(links).id(d => d.id).strength(0.7).distance(40);
+      const manyBody = d3.forceManyBody().strength(-30);
+      const collide = d3.forceCollide().radius(d => rScale(deg.get(d.id) || 1) * 1.8);
+
+      const simulation = d3.forceSimulation(nodes)
+                           .force('link', linkForce)
+                           .force('charge', manyBody)
+                           .force('center', d3.forceCenter(width/2, height/2))
+                           .force('collide', collide)
+                           .alphaTarget(0.1)
+                           .on('tick', ticked);
+
+      // Draw links and nodes
+      const g = svg.append('g');
+
+      const link = g.append('g')
+                    .attr('class','links')
+                    .selectAll('line')
+                    .data(links)
+                    .join('line')
+                    .attr('class','link')
+                    .attr('stroke-width', 1);
+
+      const node = g.append('g')
+                    .attr('class','nodes')
+                    .selectAll('circle')
+                    .data(nodes)
+                    .join('circle')
+                    .attr('class','node')
+                    .attr('r', d => rScale(deg.get(d.id) || 1))
+                    .attr('fill', d => d._color)
+                    .call(drag(simulation));
+
+      // tooltip & interactions
+      const tooltip = d3.select('#tooltip');
+
+      node.on('mouseover', function(event, d) {
+        // fade nodes/links that don't share same country
+        const same = d.Country;
+        node.transition().duration(150).style('opacity', n => (n.Country === same ? 1 : 0.2));
+        link.transition().duration(150).style('opacity', l => {
+          const sa = (l.source && l.source.Country) ? l.source.Country : (typeof l.source === 'string' ? nodes.find(n=>n.id===l.source)?.Country : l.source?.Country);
+          const ta = (l.target && l.target.Country) ? l.target.Country : (typeof l.target === 'string' ? nodes.find(n=>n.id===l.target)?.Country : l.target?.Country);
+          return (sa === same && ta === same) ? 0.9 : 0.12;
+        });
+
+      })
+      .on('mouseout', function() {
+        node.transition().duration(150).style('opacity', 1);
+        link.transition().duration(150).style('opacity', 0.6);
+      })
+      .on('click', function(event, d) {
+        // show tooltip with author data
+        const html = `<div style="font-weight:600; margin-bottom:6px;">${d.id}</div>
+                      <div><strong>Country:</strong> ${d.Country || 'Unknown'}</div>
+                      ${Object.keys(d).filter(k=>!['id','Country','_color','index','x','y','vx','vy','fx','fy'].includes(k)).map(k=>`<div><strong>${k}:</strong> ${escapeHtml(String(d[k]))}</div>`).join('')}`;
+        tooltip.html(html)
+               .style('left', (event.pageX + 8) + 'px')
+               .style('top', (event.pageY + 8) + 'px')
+               .style('display', 'block');
+      });
+
+      // hide tooltip
+      d3.select('body').on('click', function(event) {
+        const isNode = event.target.closest && event.target.closest('.node');
+        if (!isNode) tooltip.style('display', 'none');
+      });
+
+      // Build legend for top countries
+      const legend = d3.select('#legend');
+      legend.html('<div style="font-weight:600; margin-bottom:6px;">Top countries</div>');
+      const legendList = legend.append('div');
+      topCountries.forEach(c => {
+        const row = legendList.append('div').style('display','flex').style('align-items','center').style('gap','8px').style('margin','4px 0');
+        row.append('div').style('width','16px').style('height','12px').style('background', colorScale(c)).style('border-radius','2px');
+        row.append('div').text(`${c} (${countryCounts.find(cc=>cc[0]===c)[1]})`).style('font-size','12px');
+      });
+      legendList.append('div').style('display','flex').style('align-items','center').style('gap','8px').style('margin','6px 0')
+                .html(`<div style="width:16px;height:12px;background:#A9A9A9;border-radius:2px"></div><div style="font-size:12px">Other countries</div>`);
+
+      // update tick positions
+      function ticked() {
+        link
+          .attr('x1', d => getX(d.source))
+          .attr('y1', d => getY(d.source))
+          .attr('x2', d => getX(d.target))
+          .attr('y2', d => getY(d.target));
+
+        node
+          .attr('cx', d => d.x = Math.max(0, Math.min(width, d.x)))
+          .attr('cy', d => d.y = Math.max(0, Math.min(height, d.y)));
+      }
+
+      // helpers to get coordinates (source/target may be objects or ids)
+      function getX(p) { return (typeof p.x === 'number') ? p.x : (nodes.find(n=>n.id===p)?.x || (width/2)); }
+      function getY(p) { return (typeof p.y === 'number') ? p.y : (nodes.find(n=>n.id===p)?.y || (height/2)); }
+
+      // drag behavior
+      function drag(sim) {
+        function dragstarted(event, d) {
+          if (!event.active) sim.alphaTarget(0.3).restart();
+          d.fx = d.x;
+          d.fy = d.y;
+        }
+        function dragged(event, d) {
+          d.fx = event.x;
+          d.fy = event.y;
+        }
+        function dragended(event, d) {
+          if (!event.active) sim.alphaTarget(0);
+          d.fx = null;
+          d.fy = null;
+        }
+        return d3.drag()
+                 .on('start', dragstarted)
+                 .on('drag', dragged)
+                 .on('end', dragended);
+      }
+
+      const chargeInput = d3.select('#charge');
+      const collideInput = d3.select('#collide');
+      const linkInput = d3.select('#link');
+
+      chargeInput.on('input', function() {
+        const v = +this.value;
+        d3.select('#chargeVal').text(v);
+        simulation.force('charge').strength(v);
+        simulation.alpha(0.3).restart();
+      });
+
+      collideInput.on('input', function() {
+        const f = +this.value;
+        d3.select('#collideVal').text(f.toFixed(1));
+        simulation.force('collide', d3.forceCollide().radius(d => rScale(deg.get(d.id) || 1) * f));
+        simulation.alpha(0.3).restart();
+      });
+
+      linkInput.on('input', function() {
+        const s = +this.value;
+        d3.select('#linkVal').text(s.toFixed(2));
+        simulation.force('link').strength(s);
+        simulation.alpha(0.3).restart();
+      });
+
+      // Utility: escape html for tooltip
+      function escapeHtml(unsafe) {
+        return unsafe
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#039;");
+      }
+
+      // Resize handling: keep center & forces
+      window.addEventListener('resize', () => {
+        const w = +svg.node().clientWidth;
+        const h = +svg.node().clientHeight;
+        simulation.force('center', d3.forceCenter(w/2, h/2));
+        simulation.alpha(0.3).restart();
+      });
+
+    })();
+  </script>
+</body>
+</html>
